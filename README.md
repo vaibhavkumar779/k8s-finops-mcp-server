@@ -2,6 +2,8 @@
 
 A production-scoped, read-only **Model Context Protocol (MCP v2)** Streamable HTTP server written in Python 3.12 (`uv`, `mcp[cli]`, `pydantic`, `kubernetes`, `httpx`).
 
+[![M8ven Score](https://m8ven.ai/badge/mcp/vaibhavkumar779-k8s-finops-mcp-server-ya4vts?v=57f7881bfa5cd7127fc45f301ae9eca1)](https://m8ven.ai/mcp/vaibhavkumar779-k8s-finops-mcp-server-ya4vts?s=readme)
+
 ## Security Controls
 - **Bearer Authentication:** Constant-time token verification (`401 Unauthorized` on missing/invalid tokens).
 - **Tool-Level RBAC Scopes:** Enforces `read:k8s`, `read:metrics`, and `read:finops` per `tools/call` (`403 Forbidden` when missing).
