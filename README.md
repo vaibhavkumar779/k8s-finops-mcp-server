@@ -73,16 +73,17 @@ curl http://127.0.0.1:8000/healthz
 # {"status":"ok","service":"ai-platform-mcp-server"}
 ```
 
-### 2. Run with Docker
+### 2. Run with Docker (GHCR or Local Build)
 
 The container runs as non-root (`UID/GID 10001`) with a built-in `/healthz` `HEALTHCHECK`.
 
+Pull the published GHCR image (or build locally with `docker build -t k8s-finops-mcp-server:local .`):
+
 ```bash
-docker build -t k8s-finops-mcp-server:local .
 docker run --rm -p 8000:8000 \
   -e PROMETHEUS_URL="http://host.docker.internal:9090" \
   -e MCP_AUTH_TOKENS_JSON='{"replace-with-strong-random-token":{"subject":"sre-oncall","scopes":["read:k8s","read:metrics","read:finops"],"team":"platform"}}' \
-  k8s-finops-mcp-server:local
+  ghcr.io/vaibhavkumar779/k8s-finops-mcp-server:latest
 ```
 
 ### 3. MCP Client Configuration (Streamable HTTP)
@@ -105,13 +106,15 @@ Point your MCP-compatible client at `http://127.0.0.1:8000/mcp` with a Bearer to
 
 > **Kubernetes Access:** Outside a cluster, the server uses your active kubeconfig (`~/.kube/config`); inside a cluster, it loads the pod's ServiceAccount in-cluster config with a read-only `Role`/`ClusterRole` (`pods`, `events` `get`/`list` only).
 
-## Development & Testing
+## Development, Testing & Releases
 
 ```bash
 uv sync --frozen
 uv run ruff check src tests
 uv run pytest -v
 ```
+
+Pushes to `main` publish `ghcr.io/vaibhavkumar779/k8s-finops-mcp-server:main` after `ruff`, `pytest`, and Trivy pass. Pushing a semver tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) publishes versioned + `:latest` GHCR tags and creates a GitHub Release.
 
 ## Privacy & License
 
