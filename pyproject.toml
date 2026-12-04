@@ -29,6 +29,7 @@ dependencies = [
 Homepage = "https://github.com/vaibhavkumar779/k8s-finops-mcp-server"
 Repository = "https://github.com/vaibhavkumar779/k8s-finops-mcp-server"
 Issues = "https://github.com/vaibhavkumar779/k8s-finops-mcp-server/issues"
+"Privacy Policy" = "https://github.com/vaibhavkumar779/k8s-finops-mcp-server/blob/main/PRIVACY.md"
 "M8ven Trust Index" = "https://m8ven.ai/mcp/vaibhavkumar779/k8s-finops-mcp-server"
 
 [project.scripts]

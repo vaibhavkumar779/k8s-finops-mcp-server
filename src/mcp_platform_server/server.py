@@ -15,6 +15,7 @@ from mcp_platform_server.audit import AuditLogger
 from mcp_platform_server.auth import (
     AuthAndAuditMiddleware,
     Principal,
+    SlidingWindowRateLimiter,
     TokenRegistry,
     require_active_scope,
 )
@@ -303,10 +304,17 @@ def create_http_app(
     prom_client: PrometheusClient | None = None,
     token_registry: TokenRegistry | None = None,
     audit_logger: AuditLogger | None = None,
+    rate_limiter: SlidingWindowRateLimiter | None = None,
 ) -> ASGIApp:
-    """Wrap the MCP Streamable HTTP endpoint with Bearer auth, RBAC scopes, and JSON audit."""
+    """Wrap the MCP Streamable HTTP endpoint with Bearer auth, rate limits, RBAC, and audit."""
     cfg = settings or Settings.from_env()
     registry = token_registry or TokenRegistry.from_config_dict(cfg.parse_token_config())
+    limiter = rate_limiter
+    if limiter is None and cfg.rate_limit_requests > 0:
+        limiter = SlidingWindowRateLimiter(
+            max_requests=cfg.rate_limit_requests,
+            window_seconds=cfg.rate_limit_window_seconds,
+        )
     mcp = create_mcp_server(settings=cfg, k8s_client=k8s_client, prom_client=prom_client)
     transport_security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -321,6 +329,7 @@ def create_http_app(
         app=starlette_app,
         token_registry=registry,
         audit_logger=audit_logger,
+        rate_limiter=limiter,
     )
 
 

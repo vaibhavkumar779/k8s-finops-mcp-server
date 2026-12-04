@@ -5,7 +5,7 @@ from __future__ import annotations
 from starlette.testclient import TestClient
 
 from mcp_platform_server.audit import AuditLogger
-from mcp_platform_server.auth import TokenRegistry
+from mcp_platform_server.auth import SlidingWindowRateLimiter, TokenRegistry
 from mcp_platform_server.clients.k8s_client import ReadOnlyK8sClient
 from mcp_platform_server.config import Settings
 from mcp_platform_server.server import create_http_app
@@ -130,3 +130,66 @@ def test_tool_scope_enforcement_returns_403_without_required_scope(
     assert handler.records[0]["tool_name"] == "get_pod_diagnostics"
     assert handler.records[0]["target"] == "namespace:payments"
     assert "tok-metrics-only" not in str(handler.records)
+
+
+def test_sliding_window_rate_limiter_resets_after_window() -> None:
+    now = 100.0
+    limiter = SlidingWindowRateLimiter(max_requests=2, window_seconds=10.0, clock=lambda: now)
+
+    assert limiter.allow("principal:alice").allowed is True
+    assert limiter.allow("principal:alice").remaining == 0
+    blocked = limiter.allow("principal:alice")
+    assert blocked.allowed is False
+    assert blocked.retry_after_seconds == 10
+
+    now = 110.1
+    recovered = limiter.allow("principal:alice")
+    assert recovered.allowed is True
+    assert recovered.remaining == 1
+
+
+def test_http_rate_limit_per_principal_and_unauthenticated_ip(
+    k8s_client: ReadOnlyK8sClient,
+    prom_client: object,
+    token_registry: TokenRegistry,
+    audit_capture: tuple[AuditLogger, ListLogHandler],
+) -> None:
+    audit_logger, handler = audit_capture
+    limited_settings = Settings(
+        prometheus_url="http://prometheus.test",
+        rate_limit_requests=2,
+        rate_limit_window_seconds=60.0,
+    )
+    list_payload = {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}
+
+    with _build_client(
+        limited_settings, k8s_client, prom_client, token_registry, audit_logger
+    ) as client:
+        sre_headers = _mcp_headers("tok-sre-all")
+        assert client.post("/mcp", json=list_payload, headers=sre_headers).status_code == 200
+        assert client.post("/mcp", json=list_payload, headers=sre_headers).status_code == 200
+
+        r3 = client.post("/mcp", json=list_payload, headers=sre_headers)
+        assert r3.status_code == 429
+        assert r3.json()["error"] == "rate_limit_exceeded"
+        assert int(r3.headers["retry-after"]) >= 1
+        assert r3.headers["x-ratelimit-limit"] == "2"
+        assert r3.headers["x-ratelimit-remaining"] == "0"
+
+        # Separate principal has an independent quota
+        metrics_headers = _mcp_headers("tok-metrics-only")
+        assert client.post("/mcp", json=list_payload, headers=metrics_headers).status_code == 200
+
+        # Health endpoint remains public and unthrottled
+        assert client.get("/healthz").status_code == 200
+
+        # Unauthenticated requests are also throttled per client IP
+        assert client.post("/mcp", json=list_payload, headers=_mcp_headers()).status_code == 401
+        assert client.post("/mcp", json=list_payload, headers=_mcp_headers()).status_code == 401
+        assert client.post("/mcp", json=list_payload, headers=_mcp_headers()).status_code == 429
+
+    rate_limited_events = [rec for rec in handler.records if rec["outcome"] == "rate_limited"]
+    assert len(rate_limited_events) == 2
+    assert rate_limited_events[0]["principal"] == "sre-oncall-agent"
+    assert rate_limited_events[0]["error_code"] == "RATE_LIMIT_EXCEEDED"
+    assert rate_limited_events[1]["principal"] == "anonymous"

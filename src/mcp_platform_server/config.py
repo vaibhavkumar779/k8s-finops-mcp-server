@@ -41,6 +41,8 @@ class Settings:
     host: str = "0.0.0.0"
     port: int = 8000
     auth_tokens_raw: str = ""
+    rate_limit_requests: int = 60
+    rate_limit_window_seconds: float = 60.0
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -68,6 +70,8 @@ class Settings:
             host=os.getenv("MCP_HOST", "0.0.0.0"),
             port=int(os.getenv("MCP_PORT", "8000")),
             auth_tokens_raw=os.getenv("MCP_AUTH_TOKENS_JSON", ""),
+            rate_limit_requests=int(os.getenv("MCP_RATE_LIMIT_REQUESTS", "60")),
+            rate_limit_window_seconds=float(os.getenv("MCP_RATE_LIMIT_WINDOW_SECONDS", "60.0")),
         )
 
     def parse_token_config(self) -> dict[str, dict[str, object]]:

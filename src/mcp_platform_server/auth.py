@@ -6,8 +6,12 @@ import contextvars
 import hashlib
 import hmac
 import json
+import math
+import threading
 import time
 import uuid
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -161,20 +165,136 @@ async def _send_json_response(
     await send({"type": "http.response.body", "body": body})
 
 
+@dataclass(frozen=True)
+class RateLimitDecision:
+    """Result of evaluating a sliding-window rate limit check."""
+
+    allowed: bool
+    limit: int
+    remaining: int
+    retry_after_seconds: int
+
+
+class SlidingWindowRateLimiter:
+    """Thread-safe in-memory sliding-window rate limiter keyed by principal or client IP."""
+
+    def __init__(
+        self,
+        max_requests: int = 60,
+        window_seconds: float = 60.0,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
+        if max_requests <= 0:
+            raise ValueError("max_requests must be greater than 0")
+        if window_seconds <= 0:
+            raise ValueError("window_seconds must be greater than 0")
+        self.max_requests = max_requests
+        self.window_seconds = window_seconds
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._buckets: dict[str, deque[float]] = {}
+
+    def allow(self, key: str) -> RateLimitDecision:
+        """Record a request if under quota and return the rate-limit decision."""
+        now = self._clock()
+        cutoff = now - self.window_seconds
+        with self._lock:
+            bucket = self._buckets.get(key)
+            if bucket is None:
+                bucket = deque()
+                self._buckets[key] = bucket
+
+            while bucket and bucket[0] <= cutoff:
+                bucket.popleft()
+
+            if len(self._buckets) > 1024:
+                stale = [
+                    k
+                    for k, dq in self._buckets.items()
+                    if k != key and (not dq or dq[-1] <= cutoff)
+                ]
+                for k in stale:
+                    del self._buckets[k]
+
+            if len(bucket) >= self.max_requests:
+                retry_after = max(1, math.ceil((bucket[0] + self.window_seconds) - now))
+                return RateLimitDecision(
+                    allowed=False,
+                    limit=self.max_requests,
+                    remaining=0,
+                    retry_after_seconds=retry_after,
+                )
+
+            bucket.append(now)
+            remaining = max(0, self.max_requests - len(bucket))
+            return RateLimitDecision(
+                allowed=True,
+                limit=self.max_requests,
+                remaining=remaining,
+                retry_after_seconds=0,
+            )
+
+
 class AuthAndAuditMiddleware:
-    """ASGI middleware enforcing Bearer auth, per-tool RBAC scopes, and JSON audit logging."""
+    """ASGI middleware enforcing Bearer auth, rate limits, RBAC scopes, and JSON audit logging."""
 
     def __init__(
         self,
         app: ASGIApp,
         token_registry: TokenRegistry,
         audit_logger: AuditLogger | None = None,
+        rate_limiter: SlidingWindowRateLimiter | None = None,
         public_paths: frozenset[str] = frozenset({"/healthz"}),
     ) -> None:
         self.app = app
         self.token_registry = token_registry
         self.audit_logger = audit_logger or AuditLogger()
+        self.rate_limiter = rate_limiter
         self.public_paths = public_paths
+
+    async def _reject_rate_limited(
+        self,
+        *,
+        send: Send,
+        request_id: str,
+        principal_subject: str,
+        scopes: list[str],
+        http_method: str,
+        path: str,
+        start: float,
+        decision: RateLimitDecision,
+    ) -> None:
+        duration_ms = (time.perf_counter() - start) * 1000.0
+        self.audit_logger.log_event(
+            request_id=request_id,
+            principal=principal_subject,
+            scopes=scopes,
+            http_method=http_method,
+            path=path,
+            mcp_method=None,
+            tool_name=None,
+            target=None,
+            status_code=429,
+            outcome="rate_limited",
+            duration_ms=duration_ms,
+            error_code="RATE_LIMIT_EXCEEDED",
+        )
+        await _send_json_response(
+            send,
+            429,
+            {
+                "error": "rate_limit_exceeded",
+                "message": (
+                    f"Rate limit exceeded ({decision.limit} requests per window). "
+                    f"Retry after {decision.retry_after_seconds}s."
+                ),
+            },
+            extra_headers=[
+                (b"retry-after", str(decision.retry_after_seconds).encode("ascii")),
+                (b"x-ratelimit-limit", str(decision.limit).encode("ascii")),
+                (b"x-ratelimit-remaining", str(decision.remaining).encode("ascii")),
+            ],
+        )
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -194,6 +314,25 @@ class AuthAndAuditMiddleware:
         principal = self.token_registry.authenticate(auth_header)
 
         if principal is None:
+            if self.rate_limiter is not None:
+                client = scope.get("client")
+                client_host = (
+                    client[0] if isinstance(client, (tuple, list)) and client else "unknown"
+                )
+                decision = self.rate_limiter.allow(f"unauth:{client_host}")
+                if not decision.allowed:
+                    await self._reject_rate_limited(
+                        send=send,
+                        request_id=request_id,
+                        principal_subject="anonymous",
+                        scopes=[],
+                        http_method=http_method,
+                        path=path,
+                        start=start,
+                        decision=decision,
+                    )
+                    return
+
             duration_ms = (time.perf_counter() - start) * 1000.0
             self.audit_logger.log_event(
                 request_id=request_id,
@@ -219,6 +358,21 @@ class AuthAndAuditMiddleware:
                 extra_headers=[(b"www-authenticate", b"Bearer")],
             )
             return
+
+        if self.rate_limiter is not None:
+            decision = self.rate_limiter.allow(f"principal:{principal.subject}")
+            if not decision.allowed:
+                await self._reject_rate_limited(
+                    send=send,
+                    request_id=request_id,
+                    principal_subject=principal.subject,
+                    scopes=list(principal.scopes),
+                    http_method=http_method,
+                    path=path,
+                    start=start,
+                    decision=decision,
+                )
+                return
 
         # Buffer request body once so we can inspect MCP tools/call and replay cleanly to Starlette.
         body_chunks: list[bytes] = []
